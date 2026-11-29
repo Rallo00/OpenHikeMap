@@ -12,7 +12,7 @@ namespace OpenHikeMap.Services;
 public sealed record UpdateAsset(string Name, Uri Url, long Size, string? Digest);
 public sealed record ApplicationUpdate(Version Version, string Tag, UpdateAsset? Asset);
 public sealed record UpdateDownloadProgress(double? Percent, bool Verifying = false, bool Installing = false);
-public sealed record DownloadedUpdate(string ExecutablePath, string Sha256);
+public sealed record DownloadedUpdate(string ExecutablePath, string Sha256, string? PackageDirectory = null);
 
 public sealed class ApplicationUpdateService(HttpClient client)
 {
@@ -98,25 +98,50 @@ public sealed class ApplicationUpdateService(HttpClient client)
         progress?.Report(new(100, true));
         var packageHash = await HashAsync(package, timeout.Token).ConfigureAwait(false);
         if (asset.Digest is { Length: > 0 } digest && (!digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) || !packageHash.Equals(digest[7..], StringComparison.OrdinalIgnoreCase))) throw new InvalidDataException("Update checksum mismatch.");
+        string? packageDirectory = null;
         if (Path.GetExtension(package) == ".zip")
         {
-            using var archive = ZipFile.OpenRead(package);
-            var entry = archive.Entries.FirstOrDefault(e => Path.GetFileName(e.FullName).Equals("OpenHikeMap.exe", StringComparison.OrdinalIgnoreCase))
-                ?? archive.Entries.FirstOrDefault(e => Path.GetFileName(e.FullName).StartsWith("OpenHikeMap", StringComparison.OrdinalIgnoreCase) && Path.GetExtension(e.FullName).Equals(".exe", StringComparison.OrdinalIgnoreCase)
-                    && !e.Name.Contains("setup", StringComparison.OrdinalIgnoreCase) && !e.Name.Contains("install", StringComparison.OrdinalIgnoreCase) && !e.Name.Contains("update", StringComparison.OrdinalIgnoreCase));
-            if (entry is null || entry.Length <= 0 || entry.Length > MaxDownloadBytes) throw new InvalidDataException("The release does not contain OpenHikeMap.exe.");
-            await using var input = entry.Open(); await using var output = new FileStream(executable, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            var buffer = new byte[81920]; int read; long extracted = 0;
-            while ((read = await input.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) > 0)
-            {
-                extracted += read; if (extracted > entry.Length || extracted > MaxDownloadBytes) throw new InvalidDataException("Executable exceeds the archive size limit.");
-                await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token).ConfigureAwait(false);
-            }
-            if (output.Length != entry.Length) throw new InvalidDataException("Incomplete executable in release archive.");
+            packageDirectory = Path.Combine(directory, "package");
+            await ExtractPackageAsync(package, packageDirectory, executable, timeout.Token).ConfigureAwait(false);
         }
         else File.Move(package, executable);
         ValidateExecutable(executable, update.Version);
-        return new(executable, await HashAsync(executable, timeout.Token).ConfigureAwait(false));
+        return new(executable, await HashAsync(executable, timeout.Token).ConfigureAwait(false), packageDirectory);
+    }
+
+    public static async Task ExtractPackageAsync(string archivePath, string directory, string executable, CancellationToken token = default)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        if (archive.Entries.Count > 10000) throw new InvalidDataException("Too many files in the update archive.");
+        var main = archive.Entries.FirstOrDefault(e => e.Name.Equals("OpenHikeMap.exe", StringComparison.OrdinalIgnoreCase))
+            ?? archive.Entries.FirstOrDefault(e => e.Name.StartsWith("OpenHikeMap", StringComparison.OrdinalIgnoreCase) && e.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && !e.Name.Contains("setup", StringComparison.OrdinalIgnoreCase) && !e.Name.Contains("install", StringComparison.OrdinalIgnoreCase) && !e.Name.Contains("update", StringComparison.OrdinalIgnoreCase));
+        if (main is null) throw new InvalidDataException("The release does not contain OpenHikeMap.exe.");
+        var prefix = main.FullName[..^main.Name.Length];
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase); long total = 0;
+        foreach (var entry in archive.Entries.Where(e => e.Name.Length > 0 && e.FullName.StartsWith(prefix, StringComparison.Ordinal)))
+        {
+            token.ThrowIfCancellationRequested();
+            var relative = entry == main ? "OpenHikeMap.exe" : entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar);
+            var path = UpdatePackage.SafePath(directory, relative);
+            if (!paths.Add(path) || (((uint)entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                throw new InvalidDataException("Duplicate files or links in update archive.");
+            total += entry.Length;
+            if (entry.Length < 0 || entry.Length > MaxDownloadBytes || total > 2L * 1024 * 1024 * 1024)
+                throw new InvalidDataException("The extracted update package is too large.");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await using var input = entry.Open();
+            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var buffer = new byte[81920]; int read; long copied = 0;
+            while ((read = await input.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+            {
+                copied += read;
+                if (copied > entry.Length) throw new InvalidDataException("Unexpected archive entry size.");
+                await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+            }
+            if (copied != entry.Length) throw new InvalidDataException("Incomplete update package file.");
+        }
+        File.Copy(Path.Combine(directory, "OpenHikeMap.exe"), executable);
     }
 
     public static void ValidateExecutable(string path, Version? expected = null)

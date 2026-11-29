@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace OpenHikeMap.Services;
 
-public sealed record UpdateJob(string Token, string Target, string Payload, string Backup, string OldSha256, string NewSha256, string Version, string Language, int ParentId, long ParentStartedTicks);
+public sealed record UpdateJob(string Token, string Target, string Payload, string Backup, string OldSha256, string NewSha256, string Version, string Language, int ParentId, long ParentStartedTicks, List<UpdatePackageFile>? Files = null);
 public sealed record UpdateHelperResult(bool Success, string Language);
 
 public static class ApplicationUpdateInstaller
@@ -32,22 +32,43 @@ public static class ApplicationUpdateInstaller
         var oldHash = await ApplicationUpdateService.HashAsync(target, token).ConfigureAwait(false);
         var backup = Path.Combine(Path.GetDirectoryName(target)!, "." + Path.GetFileNameWithoutExtension(target) + "." + nonce + ".previous.exe");
         using var parent = Process.GetCurrentProcess();
-        var job = new UpdateJob(nonce, target, download.ExecutablePath, backup, oldHash, download.Sha256, version.ToString(4), language, parent.Id, parent.StartTime.ToUniversalTime().Ticks);
-        File.Copy(target, Path.Combine(stage, "OpenHikeMap.Update.exe"));
+        List<UpdatePackageFile>? files = null;
+        if (download.PackageDirectory is not null)
+        {
+            if (!SamePath(download.PackageDirectory, Path.Combine(stage, "package"))) throw new InvalidDataException("Unexpected update package directory.");
+            files = await UpdatePackage.PrepareAsync(download.PackageDirectory, target, token).ConfigureAwait(false);
+        }
+        var job = new UpdateJob(nonce, target, download.ExecutablePath, backup, oldHash, download.Sha256, version.ToString(4), language, parent.Id, parent.StartTime.ToUniversalTime().Ticks, files);
+        UpdatePackage.StageHelper(target, Path.Combine(stage, "helper"));
         var path = Path.Combine(stage, "job.json"); await File.WriteAllTextAsync(path, JsonSerializer.Serialize(job), token).ConfigureAwait(false); return path;
     }
     public static async Task LaunchAsync(string jobPath, CancellationToken token)
     {
         var job = LoadJob(jobPath); var stage = Path.GetDirectoryName(jobPath)!;
-        var start = new ProcessStartInfo(Path.Combine(stage, "OpenHikeMap.Update.exe")) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = stage };
+        var start = new ProcessStartInfo(HelperPath(stage)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(HelperPath(stage))!, RedirectStandardError = true };
         start.ArgumentList.Add("--apply-update"); start.ArgumentList.Add(jobPath); start.ArgumentList.Add(job.Token);
         using var helper = Process.Start(start) ?? throw new IOException("Unable to start the updater.");
+        async Task<string> ReadStartupErrorAsync()
+        {
+            try { return await helper.StandardError.ReadToEndAsync().ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { return ""; }
+        }
+        var startupError = ReadStartupErrorAsync();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
             await File.WriteAllTextAsync(Path.Combine(stage, "helper.pid"), helper.Id.ToString(), timeout.Token).ConfigureAwait(false);
             var ready = Path.Combine(stage, "ready");
-            while (!File.Exists(ready)) { if (helper.HasExited) throw new IOException("Updater exited before it was ready."); await Task.Delay(100, timeout.Token).ConfigureAwait(false); }
+            while (!File.Exists(ready))
+            {
+                if (helper.HasExited)
+                {
+                    var details = await startupError.ConfigureAwait(false);
+                    if (details.Length > 2000) details = details[..2000];
+                    throw new IOException($"Updater exited before it was ready (exit {helper.ExitCode}). {details}".Trim());
+                }
+                await Task.Delay(100, timeout.Token).ConfigureAwait(false);
+            }
             if (await File.ReadAllTextAsync(ready, timeout.Token).ConfigureAwait(false) != job.Token) throw new InvalidDataException("Updater handshake failed.");
         }
         catch { await File.WriteAllTextAsync(Path.Combine(stage, "cancelled"), job.Token, CancellationToken.None).ConfigureAwait(false); throw; }
@@ -64,10 +85,12 @@ public static class ApplicationUpdateInstaller
         {
             if (args.Length != 3) throw new InvalidDataException("Invalid updater arguments.");
             job = LoadJob(args[1]); var stage = Path.GetDirectoryName(args[1])!;
-            if (args[2] != job.Token || !SamePath(Environment.ProcessPath!, Path.Combine(stage, "OpenHikeMap.Update.exe"))) throw new InvalidDataException("Updater identity mismatch.");
+            if (args[2] != job.Token || !SamePath(Environment.ProcessPath!, HelperPath(stage))) throw new InvalidDataException("Updater identity mismatch.");
             ApplicationUpdateService.ValidateExecutable(job.Payload, ParseVersion(job.Version));
             if (!string.Equals(await ApplicationUpdateService.HashAsync(job.Payload).ConfigureAwait(false), job.NewSha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Update payload changed.");
-            await File.WriteAllTextAsync(Path.Combine(stage, "ready"), job.Token).ConfigureAwait(false);
+            var ready = Path.Combine(stage, "ready");
+            await File.WriteAllTextAsync(ready + ".tmp", job.Token).ConfigureAwait(false);
+            File.Move(ready + ".tmp", ready);
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
             try
             {
@@ -105,7 +128,8 @@ public static class ApplicationUpdateInstaller
                     if (installed)
                     {
                         if (!string.Equals(await ApplicationUpdateService.HashAsync(job.Backup).ConfigureAwait(false), job.OldSha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Previous executable checksum mismatch.");
-                        File.Replace(job.Backup, job.Target, null, true);
+                        if (job.Files is not null) await UpdatePackage.RollbackAsync(Path.GetDirectoryName(args[1])!, job).ConfigureAwait(false);
+                        else File.Replace(job.Backup, job.Target, null, true);
                     }
                     var parentAlive = false;
                     try { using var parent = Process.GetProcessById(job.ParentId); parentAlive = !parent.HasExited && parent.StartTime.ToUniversalTime().Ticks == job.ParentStartedTicks; } catch (ArgumentException) { }
@@ -126,6 +150,11 @@ public static class ApplicationUpdateInstaller
         ApplicationUpdateService.ValidateExecutable(job.Target);
         if (token != job.Token || !string.Equals(await ApplicationUpdateService.HashAsync(job.Target, cancellationToken).ConfigureAwait(false), job.OldSha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The original executable changed; update cancelled.");
         ApplicationUpdateService.ValidateExecutable(job.Payload, ParseVersion(job.Version));
+        if (job.Files is not null)
+        {
+            await UpdatePackage.ApplyAsync(Path.GetDirectoryName(jobPath)!, job, cancellationToken).ConfigureAwait(false);
+            return;
+        }
         var temporary = Path.Combine(Path.GetDirectoryName(job.Target)!, "." + Path.GetFileName(job.Target) + "." + job.Token + ".update");
         try
         {
@@ -170,7 +199,7 @@ public static class ApplicationUpdateInstaller
                 try
                 {
                     using var helper = Process.GetProcessById(pid);
-                    if (!helper.HasExited && SamePath(helper.MainModule?.FileName ?? "", Path.Combine(directory, "OpenHikeMap.Update.exe")))
+                    if (!helper.HasExited && SamePath(helper.MainModule?.FileName ?? "", HelperPath(directory)))
                     { using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)); await helper.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
                 }
                 catch (ArgumentException) { /* The helper already exited. */ }
@@ -199,6 +228,7 @@ public static class ApplicationUpdateInstaller
         var full = Path.GetFullPath(path);
         if (!SamePath(Path.GetDirectoryName(full)!, Root) || !Guid.TryParseExact(Path.GetFileName(full), "N", out _) || Directory.Exists(full) && (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Invalid update staging directory.");
     }
+    private static string HelperPath(string stage) => Path.Combine(stage, "helper", "OpenHikeMap.Update.exe");
     private static Version ParseVersion(string value) => ApplicationUpdateService.TryVersion(value, out var version) ? version : throw new InvalidDataException("Invalid update version.");
     private static bool SamePath(string first, string second) => Path.GetFullPath(first).Equals(Path.GetFullPath(second), StringComparison.OrdinalIgnoreCase);
     private static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
